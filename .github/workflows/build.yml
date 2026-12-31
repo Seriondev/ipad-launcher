@@ -1,0 +1,345 @@
+name: VizkoPad
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Tulis project
+        run: |
+          mkdir -p app/src/main/java/com/vizko/pad
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.0' }
+          android {
+            namespace 'com.vizko.pad'
+            compileSdk 34
+            defaultConfig { applicationId 'com.vizko.pad'; minSdk 24; targetSdk 34; versionCode 1; versionName '1' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <queries><intent>
+              <action android:name="android.intent.action.MAIN"/>
+              <category android:name="android.intent.category.LAUNCHER"/>
+            </intent></queries>
+            <application android:label="VizkoPad">
+              <activity android:name=".Home" android:exported="true" android:launchMode="singleTask"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.HOME"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/vizko/pad/Home.java <<'EOF'
+          package com.vizko.pad;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.ResolveInfo;
+          import android.graphics.*;
+          import android.graphics.drawable.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.view.*;
+          import android.widget.*;
+          import java.io.*;
+          import java.util.*;
+
+          public class Home extends Activity {
+            FrameLayout root; Bitmap wall, blur; SharedPreferences sp;
+            HorizontalScrollView scroll; LinearLayout pages, dock, dots;
+            int page, w, h, top, bottom;
+
+            int dp(float v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+            public void onCreate(Bundle b) {
+              super.onCreate(b);
+              sp = getSharedPreferences("pad", 0);
+              Window win = getWindow();
+              win.setStatusBarColor(0); win.setNavigationBarColor(0);
+              win.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                  | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+              root = new FrameLayout(this) {
+                protected void onSizeChanged(int nw, int nh, int ow, int oh) {
+                  w = nw; h = nh; post(() -> { loadWall(); build(); });
+                }
+              };
+              root.setOnApplyWindowInsetsListener((v, i) -> {
+                top = i.getSystemWindowInsetTop(); bottom = i.getSystemWindowInsetBottom(); return i;
+              });
+              setContentView(root);
+            }
+
+            protected void onResume() {
+              super.onResume();
+              if (w == 0) return;
+              build();
+              scroll.setScaleX(1.18f); scroll.setScaleY(1.18f); scroll.setAlpha(0);
+              scroll.animate().scaleX(1).scaleY(1).alpha(1).setDuration(380)
+                  .setInterpolator(new android.view.animation.DecelerateInterpolator(2));
+              dock.setTranslationY(dp(120));
+              dock.animate().translationY(0).setDuration(420)
+                  .setInterpolator(new android.view.animation.OvershootInterpolator(0.8f))
+                  .setUpdateListener(a -> dock.invalidate());
+            }
+
+            public void onBackPressed() { if (scroll != null) go(0); }
+            protected void onNewIntent(Intent i) { if (scroll != null) go(0); }
+
+            void loadWall() {
+              Bitmap src = BitmapFactory.decodeFile(new File(getFilesDir(), "wall").getPath());
+              wall = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+              Canvas c = new Canvas(wall);
+              Paint p = new Paint(3);
+              if (src != null) {
+                float s = Math.max((float) w / src.getWidth(), (float) h / src.getHeight());
+                Matrix m = new Matrix();
+                m.setScale(s, s);
+                m.postTranslate((w - src.getWidth() * s) / 2, (h - src.getHeight() * s) / 2);
+                c.drawBitmap(src, m, p);
+              } else {
+                p.setShader(new LinearGradient(0, 0, w, h, 0xff1b2a6b, 0xffd86f9b, Shader.TileMode.CLAMP));
+                c.drawPaint(p);
+                int[] col = {0xcc35c7e8, 0xccffb36b, 0xcc7b4dff};
+                float[][] at = {{0.1f, 0.3f}, {0.9f, 0.75f}, {0.7f, 0.15f}};
+                for (int i = 0; i < 3; i++) {
+                  float x = w * at[i][0], y = h * at[i][1], r = Math.max(w, h) * 0.45f;
+                  p.setShader(new RadialGradient(x, y, r, col[i], col[i] & 0xffffff, Shader.TileMode.CLAMP));
+                  c.drawCircle(x, y, r, p);
+                }
+              }
+              blur = soften(wall);
+              root.setBackground(new BitmapDrawable(getResources(), wall));
+            }
+
+            Bitmap soften(Bitmap in) {
+              int bw = 100, bh = Math.max(1, 100 * h / w), r = 3;
+              Bitmap s = Bitmap.createScaledBitmap(in, bw, bh, true).copy(Bitmap.Config.ARGB_8888, true);
+              int[] a = new int[bw * bh], o = new int[bw * bh];
+              s.getPixels(a, 0, bw, 0, 0, bw, bh);
+              for (int pass = 0; pass < 4; pass++) {
+                boolean hor = pass % 2 == 0;
+                for (int y = 0; y < bh; y++) for (int x = 0; x < bw; x++) {
+                  int R = 0, G = 0, B = 0;
+                  for (int k = -r; k <= r; k++) {
+                    int xx = hor ? Math.min(bw - 1, Math.max(0, x + k)) : x;
+                    int yy = hor ? y : Math.min(bh - 1, Math.max(0, y + k));
+                    int c = a[yy * bw + xx];
+                    R += Color.red(c); G += Color.green(c); B += Color.blue(c);
+                  }
+                  int n = 2 * r + 1;
+                  o[y * bw + x] = Color.rgb(R / n, G / n, B / n);
+                }
+                System.arraycopy(o, 0, a, 0, a.length);
+              }
+              s.setPixels(a, 0, bw, 0, 0, bw, bh);
+              return s;
+            }
+
+            class Glass extends LinearLayout {
+              Glass() { super(Home.this); setWillNotDraw(false); }
+              protected void onDraw(Canvas c) {
+                Path path = new Path();
+                RectF r = new RectF(0, 0, getWidth(), getHeight());
+                path.addRoundRect(r, dp(30), dp(30), Path.Direction.CW);
+                c.save();
+                c.clipPath(path);
+                c.drawBitmap(blur, null, new RectF(-getX(), -getY(), w - getX(), h - getY()), new Paint(3));
+                c.drawColor(0x45ffffff);
+                c.restore();
+              }
+            }
+
+            Bitmap icon(Drawable d, int s) {
+              Bitmap b = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888);
+              Canvas c = new Canvas(b);
+              Path p = new Path();
+              p.addRoundRect(new RectF(0, 0, s, s), s * 0.23f, s * 0.23f, Path.Direction.CW);
+              c.clipPath(p);
+              if (Build.VERSION.SDK_INT >= 26 && d instanceof AdaptiveIconDrawable) {
+                AdaptiveIconDrawable ad = (AdaptiveIconDrawable) d;
+                for (Drawable l : new Drawable[]{ad.getBackground(), ad.getForeground()}) {
+                  if (l == null) continue;
+                  l.setBounds(-s / 4, -s / 4, s + s / 4, s + s / 4);
+                  l.draw(c);
+                }
+              } else {
+                c.drawColor(Color.WHITE);
+                d.setBounds(s / 10, s / 10, s * 9 / 10, s * 9 / 10);
+                d.draw(c);
+              }
+              return b;
+            }
+
+            View cell(ResolveInfo ri, boolean label) {
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setGravity(Gravity.CENTER);
+              ImageView img = new ImageView(this);
+              img.setImageBitmap(icon(ri.loadIcon(getPackageManager()), dp(58)));
+              box.addView(img, dp(58), dp(58));
+              if (label) {
+                TextView t = new TextView(this);
+                t.setText(ri.loadLabel(getPackageManager()));
+                t.setTextColor(Color.WHITE); t.setTextSize(12);
+                t.setSingleLine(); t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                t.setGravity(Gravity.CENTER); t.setShadowLayer(6, 0, 1, 0x99000000);
+                t.setPadding(dp(4), dp(5), dp(4), 0);
+                box.addView(t, -1, -2);
+              }
+              box.setOnTouchListener((v, e) -> {
+                int a = e.getAction();
+                if (a == MotionEvent.ACTION_DOWN) img.animate().scaleX(0.85f).scaleY(0.85f).setDuration(100);
+                if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL)
+                  img.animate().scaleX(1).scaleY(1).setDuration(180);
+                return false;
+              });
+              box.setOnClickListener(v -> {
+                Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                    .setClassName(ri.activityInfo.packageName, ri.activityInfo.name)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i, ActivityOptions.makeScaleUpAnimation(img, 0, 0, img.getWidth(), img.getHeight()).toBundle());
+              });
+              box.setOnLongClickListener(v -> { menu(ri); return true; });
+              return box;
+            }
+
+            void menu(ResolveInfo ri) {
+              String key = ri.activityInfo.name, pkg = ri.activityInfo.packageName;
+              Set<String> set = new HashSet<>(sp.getStringSet("dock", new HashSet<>()));
+              String[] items = {set.contains(key) ? "Lepas dari dock" : "Pasang ke dock", "Info aplikasi", "Ganti wallpaper"};
+              new AlertDialog.Builder(this).setItems(items, (d, n) -> {
+                if (n == 0) {
+                  if (!set.remove(key)) {
+                    if (set.size() >= (w > h ? 8 : 5)) { Toast.makeText(this, "Dock penuh", 0).show(); return; }
+                    set.add(key);
+                  }
+                  sp.edit().putStringSet("dock", set).apply();
+                  build();
+                } else if (n == 1) {
+                  startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + pkg)));
+                } else {
+                  startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).setType("image/*"), 1);
+                }
+              }).show();
+            }
+
+            protected void onActivityResult(int req, int res, Intent data) {
+              if (res != RESULT_OK || data == null) return;
+              try {
+                BitmapFactory.Options o = new BitmapFactory.Options();
+                o.inSampleSize = 2;
+                Bitmap b = BitmapFactory.decodeStream(getContentResolver().openInputStream(data.getData()), null, o);
+                try (FileOutputStream f = new FileOutputStream(new File(getFilesDir(), "wall"))) {
+                  b.compress(Bitmap.CompressFormat.JPEG, 92, f);
+                }
+                loadWall(); build();
+              } catch (Exception e) { Toast.makeText(this, "Gagal buka gambar", 0).show(); }
+            }
+
+            void go(int p) { page = p; scroll.smoothScrollTo(p * w, 0); mark(); }
+
+            void mark() {
+              for (int i = 0; i < dots.getChildCount(); i++)
+                dots.getChildAt(i).setAlpha(i == page ? 1f : 0.4f);
+            }
+
+            void build() {
+              if (wall == null) return;
+              root.removeAllViews();
+              List<ResolveInfo> apps = getPackageManager().queryIntentActivities(
+                  new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0);
+              Collections.sort(apps, new ResolveInfo.DisplayNameComparator(getPackageManager()));
+              Set<String> set = sp.getStringSet("dock", new HashSet<>());
+
+              dock = new Glass();
+              dock.setGravity(Gravity.CENTER);
+              dock.setPadding(dp(8), dp(10), dp(8), dp(10));
+              List<ResolveInfo> rest = new ArrayList<>();
+              for (ResolveInfo r : apps) {
+                if (set.contains(r.activityInfo.name)) dock.addView(cell(r, false), dp(w > h ? 72 : 66), dp(62));
+                else if (!r.activityInfo.packageName.equals(getPackageName())) rest.add(r);
+              }
+              if (dock.getChildCount() == 0) {
+                TextView t = new TextView(this);
+                t.setText("Tahan ikon untuk pasang ke dock");
+                t.setTextColor(Color.WHITE); t.setGravity(Gravity.CENTER);
+                dock.addView(t, dp(270), dp(62));
+              }
+
+              int cols = w > h ? 6 : 4;
+              int area = h - top - bottom - dp(130);
+              int rows = Math.max(1, area / dp(100));
+              int count = Math.max(1, (rest.size() + cols * rows - 1) / (cols * rows));
+              pages = new LinearLayout(this);
+              for (int p = 0; p < count; p++) {
+                GridLayout g = new GridLayout(this);
+                g.setColumnCount(cols);
+                for (int i = p * cols * rows; i < Math.min(rest.size(), (p + 1) * cols * rows); i++)
+                  g.addView(cell(rest.get(i), true), (w - dp(24)) / cols, area / rows);
+                g.setPadding(dp(12), 0, dp(12), 0);
+                pages.addView(g, w, area);
+              }
+              scroll = new HorizontalScrollView(this) {
+                float start;
+                public boolean onInterceptTouchEvent(MotionEvent e) {
+                  if (e.getAction() == MotionEvent.ACTION_DOWN) start = e.getX();
+                  return super.onInterceptTouchEvent(e);
+                }
+                public boolean onTouchEvent(MotionEvent e) {
+                  if (e.getAction() == MotionEvent.ACTION_UP) {
+                    float d = e.getX() - start;
+                    int n = page + (d < -dp(50) ? 1 : d > dp(50) ? -1 : 0);
+                    go(Math.max(0, Math.min(pages.getChildCount() - 1, n)));
+                    return true;
+                  }
+                  return super.onTouchEvent(e);
+                }
+              };
+              scroll.setHorizontalScrollBarEnabled(false);
+              scroll.addView(pages);
+              FrameLayout.LayoutParams sl = new FrameLayout.LayoutParams(w, area);
+              sl.topMargin = top + dp(8);
+              root.addView(scroll, sl);
+
+              dots = new LinearLayout(this);
+              for (int i = 0; i < count; i++) {
+                View v = new View(this);
+                GradientDrawable o = new GradientDrawable();
+                o.setShape(GradientDrawable.OVAL); o.setColor(Color.WHITE);
+                v.setBackground(o);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(7), dp(7));
+                lp.setMargins(dp(4), 0, dp(4), 0);
+                dots.addView(v, lp);
+              }
+              FrameLayout.LayoutParams dl = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+              dl.bottomMargin = bottom + dp(98);
+              root.addView(dots, dl);
+
+              FrameLayout.LayoutParams kl = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+              kl.bottomMargin = bottom + dp(8);
+              root.addView(dock, kl);
+
+              page = Math.min(page, count - 1);
+              scroll.post(() -> scroll.scrollTo(page * w, 0));
+              mark();
+            }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - run: cp app/build/outputs/apk/debug/app-debug.apk VizkoPad-v1.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: VizkoPad-v1, path: VizkoPad-v1.apk }
